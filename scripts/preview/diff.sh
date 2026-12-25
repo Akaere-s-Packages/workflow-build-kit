@@ -24,11 +24,12 @@ set -euo pipefail
 # touches or how long their paths are.
 MAX_ROWS_CHARS=55000
 
-name="" old_version="" new_version="" build_status="" job_url="" file_list="" published_base_url=""
+name="" distro="archlinux" old_version="" new_version="" build_status="" job_url="" file_list="" published_base_url=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name) name="$2"; shift 2 ;;
+    --distro) distro="$2"; shift 2 ;;
     --old-version) old_version="$2"; shift 2 ;;
     --new-version) new_version="$2"; shift 2 ;;
     --build-status) build_status="$2"; shift 2 ;;
@@ -73,33 +74,49 @@ fmt_delta() {
 # the diff degrades to "nothing to compare against" rather than crashing
 # the whole PR check — this job has no credentials to fall back on, so
 # best-effort is all it can do.
+fetch_one_url() {
+  local url="$1" out_file="$2" err_file="$3"
+  curl -sS -L --max-time 15 -o "$out_file" -w '%{http_code}' "$url" 2>"$err_file"
+}
+
 fetch_published() {
-  local base_url="$1" pkg_name="$2"
-  local url="${base_url%/}/packageDetails/${pkg_name}.json"
+  local base_url="$1" pkg_distro="$2" pkg_name="$3"
+  local url="${base_url%/}/packageDetails/${pkg_distro}/${pkg_name}.json"
+  local legacy_url="${base_url%/}/packageDetails/${pkg_name}.json"
   local body_file err_file http_code
   body_file="$(mktemp)"
   err_file="$(mktemp)"
 
-  if http_code="$(curl -sS -L --max-time 15 -o "$body_file" -w '%{http_code}' "$url" 2>"$err_file")"; then
+  if http_code="$(fetch_one_url "$url" "$body_file" "$err_file")"; then
     :
   else
-    echo "::warning::couldn't fetch published data for $pkg_name ($(cat "$err_file")), diffing against nothing" >&2
+    echo "::warning::couldn't fetch published data for ${pkg_distro}/${pkg_name} ($(cat "$err_file")), diffing against nothing" >&2
     rm -f "$body_file" "$err_file"
     return
   fi
+
+  # Fallback to flat /packageDetails/<name>.json during index transition for archlinux
+  if [[ ( "$http_code" == "404" || ( "$http_code" == "000" && "$base_url" == file://* ) ) && "$pkg_distro" == "archlinux" ]]; then
+    http_code="$(fetch_one_url "$legacy_url" "$body_file" "$err_file" || true)"
+  fi
+  # curl returns 000 with exit 0 on a successful file:// read on some builds, or 000 with nonzero on missing file;
+  # normalize non-empty valid file:// payload to 200.
+  if [[ "$base_url" == file://* && -s "$body_file" ]]; then
+    http_code="200"
+  fi
   rm -f "$err_file"
 
-  if [[ "$http_code" == "404" ]]; then
+  if [[ "$http_code" == "404" || "$http_code" == "000" || -z "$http_code" ]]; then
     rm -f "$body_file"
     return
   fi
   if [[ "$http_code" != "200" ]]; then
-    echo "::warning::couldn't fetch published data for $pkg_name (HTTP $http_code), diffing against nothing" >&2
+    echo "::warning::couldn't fetch published data for ${pkg_distro}/${pkg_name} (HTTP $http_code), diffing against nothing" >&2
     rm -f "$body_file"
     return
   fi
   if ! jq -e . "$body_file" >/dev/null 2>&1; then
-    echo "::warning::couldn't fetch published data for $pkg_name (invalid JSON), diffing against nothing" >&2
+    echo "::warning::couldn't fetch published data for ${pkg_distro}/${pkg_name} (invalid JSON), diffing against nothing" >&2
     rm -f "$body_file"
     return
   fi
@@ -107,9 +124,13 @@ fetch_published() {
   rm -f "$body_file"
 }
 
-anchor="<!-- workflow-build-kit:${name} -->"
+if [[ "$distro" == "archlinux" ]]; then
+  anchor="<!-- workflow-build-kit:${name} -->"
+else
+  anchor="<!-- workflow-build-kit:${distro}:${name} -->"
+fi
 lines=()
-lines+=("### 📦 ${name} build preview" "")
+lines+=("### 📦 ${distro}/${name} build preview" "")
 lines+=("Version: \`${old_version:-(new)}\` -> \`${new_version}\`")
 
 if [[ "$build_status" == "failure" ]]; then
@@ -127,7 +148,7 @@ fi
 
 published_present=false
 published_json='{}'
-published_raw="$(fetch_published "$published_base_url" "$name")"
+published_raw="$(fetch_published "$published_base_url" "$distro" "$name")"
 if [[ -n "$published_raw" ]]; then
   published_json="$published_raw"
   published_present=true

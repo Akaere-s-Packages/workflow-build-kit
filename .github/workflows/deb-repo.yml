@@ -1,0 +1,460 @@
+name: deb-repo
+
+# Reusable workflow called by Registry/.github/workflows/deb-repo.yml.
+# Builds & container-tests changed or updated .deb packages on native amd64 and
+# arm64 runners, verifies end-to-end signed APT repository installation, and
+# (on main / schedule / workflow_dispatch when R2 & GPG secrets are present)
+# publishes to Cloudflare R2 under deb/, signs GitHub Artifact Attestations,
+# updates deb/versions.json, syncs WebSite-Kit's deb shards, and refreshes
+# Registry/README.md.
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: "Space-separated NAME or NAME@VERSION (empty = check all packages)"
+        required: false
+        type: string
+        default: ""
+      force-rebuild:
+        description: "Ignore deb/versions.json and rebuild even if already published"
+        required: false
+        type: boolean
+        default: false
+      base-sha:
+        description: "Base commit SHA for pull_request / push change detection"
+        required: false
+        type: string
+        default: ""
+      build-kit-repo:
+        description: "workflow-build-kit repository slug"
+        required: false
+        type: string
+        default: "Akaere-s-Packages/workflow-build-kit"
+      build-kit-ref:
+        description: "workflow-build-kit git ref"
+        required: false
+        type: string
+        default: "main"
+      website-kit-repo:
+        description: "WebSite-Kit repository slug"
+        required: false
+        type: string
+        default: "Akaere-s-Packages/WebSite-Kit"
+      pages-domain:
+        description: "Public website domain for README links"
+        required: false
+        type: string
+        default: "packages.pysio.online"
+    secrets:
+      R2_ENDPOINT:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+      R2_BUCKET:
+        required: false
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
+        required: false
+      WEBSITE_KIT_PUSH_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: registry
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.build-kit-repo }}
+          ref: ${{ inputs.build-kit-ref }}
+          path: build-kit
+      - name: Run shellcheck on deb engine and package recipes
+        run: |
+          (cd build-kit/backends/deb && shellcheck -x ./*.sh)
+          shopt -s nullglob
+          recipes=(registry/deb/packages/*/*.sh)
+          shopt -u nullglob
+          if (( ${#recipes[@]} > 0 )); then
+            shellcheck -x --rcfile build-kit/backends/deb/.shellcheckrc "${recipes[@]}"
+          fi
+
+  matrix:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.compute.outputs.matrix }}
+      repo: ${{ steps.compute.outputs.repo }}
+      sha: ${{ steps.compute.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          path: registry
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.build-kit-repo }}
+          ref: ${{ inputs.build-kit-ref }}
+          path: build-kit
+
+      - name: Compute build matrix
+        id: compute
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          FORCE_REBUILD: ${{ inputs.force-rebuild }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_SHA: ${{ inputs.base-sha }}
+        run: |
+          export DEB_ROOT="$PWD/registry/deb"
+          sha=$(git -C registry rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          if [[ $EVENT_NAME == "schedule" || $EVENT_NAME == "workflow_dispatch" ]]; then
+            vfile="$DEB_ROOT/versions.json"
+            [[ $FORCE_REBUILD == "true" ]] && vfile="/dev/null"
+            # shellcheck disable=SC2086
+            matrix=$(VERSIONS_FILE="$vfile" bash build-kit/backends/deb/check.sh $INPUT_PACKAGES)
+            echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+            echo "repo=true" >> "$GITHUB_OUTPUT"
+          elif [[ $EVENT_NAME == "pull_request" ]]; then
+            bash build-kit/backends/deb/ci-matrix.sh "$BASE_SHA" >> "$GITHUB_OUTPUT"
+          elif [[ $REF_NAME == "main" ]]; then
+            matrix=$(bash build-kit/backends/deb/check.sh)
+            echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+            echo "repo=true" >> "$GITHUB_OUTPUT"
+          else
+            git -C registry fetch -q origin main:refs/remotes/origin/main 2>/dev/null || true
+            base="$BASE_SHA"
+            if git -C registry rev-parse --verify origin/main >/dev/null 2>&1; then
+              base=$(git -C registry merge-base origin/main HEAD)
+            fi
+            bash build-kit/backends/deb/ci-matrix.sh "$base" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write matrix summary
+        env:
+          MATRIX: ${{ steps.compute.outputs.matrix }}
+        run: |
+          {
+            echo "### DEB Build Matrix"
+            if [[ $MATRIX == "[]" ]]; then
+              echo "_No package builds needed._"
+            else
+              jq -r '.[] | "- `\(.package)` `\(.version)` (`\(.arch)`)"' <<< "$MATRIX"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: [lint, matrix]
+    if: needs.matrix.outputs.matrix != '[]'
+    name: ${{ matrix.package }} ${{ matrix.version }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.matrix) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PACKAGE: ${{ matrix.package }}
+      VERSION: ${{ matrix.version }}
+      ARCH: ${{ matrix.arch }}
+      NFPM_VERSION: "2.49.2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.matrix.outputs.sha }}
+          path: registry
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.build-kit-repo }}
+          ref: ${{ inputs.build-kit-ref }}
+          path: build-kit
+
+      - name: Install build dependencies and nfpm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libarchive-tools xz-utils
+          case "$(uname -m)" in
+            x86_64) nfpm_arch="x86_64" ;;
+            aarch64|arm64) nfpm_arch="arm64" ;;
+            *) echo "Unsupported runner arch $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${nfpm_arch}.tar.gz" |
+            sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build .deb package
+        run: DEB_ROOT="$PWD/registry/deb" bash build-kit/backends/deb/build.sh "$PACKAGE" "$VERSION" "$ARCH"
+
+      - name: Test .deb package in Debian & Ubuntu containers
+        run: DEB_ROOT="$PWD/registry/deb" bash build-kit/backends/deb/test.sh "$PACKAGE" "$VERSION" "$ARCH"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb-dist-${{ matrix.package }}-${{ matrix.version }}-${{ matrix.arch }}
+          path: registry/deb/dist/
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 7
+
+  repo-verify:
+    needs: [matrix, build]
+    if: needs.matrix.outputs.matrix != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.matrix.outputs.sha }}
+          path: registry
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.build-kit-repo }}
+          ref: ${{ inputs.build-kit-ref }}
+          path: build-kit
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: deb-dist-*
+          path: registry/deb/dist
+          merge-multiple: true
+
+      - name: Assemble signed APT repository & verify client installation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt-utils dpkg-dev gnupg jq xz-utils libarchive-tools
+
+          export DEB_ROOT="$PWD/registry/deb"
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m700 "$GNUPGHOME"
+          gpg --batch --passphrase "" --quick-gen-key "Akaere CI Verify <ci@packages.pysio.online>" ed25519 sign never
+          export GPG_KEY_ID
+          GPG_KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+
+          repo_out="$RUNNER_TEMP/apt-repo"
+          ver_out="$RUNNER_TEMP/versions.json"
+          REPO_DEST="$repo_out" VERSIONS_FILE="$ver_out" bash build-kit/backends/deb/publish.sh
+
+          source build-kit/backends/deb/lib.sh
+          shopt -s nullglob
+          for m in "$DEB_ROOT"/dist/manifest/*@*@amd64; do
+            pkg=$(basename "$m")
+            pkg=${pkg%%@*}
+            load_package "$pkg"
+            docker run --rm \
+              -v "$PWD/build-kit/backends/deb:/kit:ro" \
+              -v "$repo_out:/repo:ro" \
+              -e NAME="$pkg" \
+              -e TEST_CMD="$TEST_CMD" \
+              docker.io/library/debian:13 bash -euxc '
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y -qq curl ca-certificates >/dev/null
+                REPO_URL=file:///repo bash /kit/repo.sh
+                apt-cache policy "$NAME" | grep -q "file:/repo/deb"
+                apt-get install -y -qq "$NAME"
+                bash -euxc "$TEST_CMD"
+                apt-get purge -y -qq "$NAME"
+              '
+          done
+          shopt -u nullglob
+
+          # Also smoke-test website data generation against the newly built debs
+          mkdir -p "$RUNNER_TEMP/website_data"
+          cp "$ver_out" "$DEB_ROOT/versions.json"
+          bash build-kit/backends/deb/gen_website_data.sh \
+            --registry-root registry \
+            --website-data-dir "$RUNNER_TEMP/website_data" \
+            --dist-dir "$DEB_ROOT/dist" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          {
+            echo "### Verified Signed APT Repository"
+            echo ""
+            echo "| File | Arch | Version | Size | SHA-256 |"
+            echo "|---|---|---|---|---|"
+            for f in "$repo_out"/deb/pool/main/*/*/*.deb; do
+              [[ -e $f ]] || continue
+              printf '| `%s` | `%s` | `%s` | `%s` | `%s` |\n' \
+                "$(basename "$f")" \
+                "$(dpkg-deb -f "$f" Architecture)" \
+                "$(dpkg-deb -f "$f" Version)" \
+                "$(du -h "$f" | cut -f1)" \
+                "$(sha256sum "$f" | cut -d' ' -f1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apt-repo-verified
+          path: ${{ runner.temp }}/apt-repo/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [matrix, build, repo-verify]
+    if: >-
+      needs.matrix.outputs.matrix != '[]' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: akaere-deb-publish
+      cancel-in-progress: false
+    env:
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+    steps:
+      - name: Check R2 & GPG secrets availability
+        id: check-secrets
+        env:
+          HAS_GPG: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          HAS_R2: ${{ secrets.R2_BUCKET != '' }}
+        run: |
+          if [[ $HAS_GPG != "true" || $HAS_R2 != "true" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Live R2 Publish Skipped (Fork / Validation Mode)"
+              echo "Secrets \`R2_BUCKET\` / \`GPG_PRIVATE_KEY\` are not configured in this repository."
+              echo "Download the signed, container-verified APT repository from the **\`apt-repo-verified\`** workflow artifact."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.check-secrets.outputs.enabled == 'true'
+        with:
+          ref: ${{ needs.matrix.outputs.sha }}
+          fetch-depth: 0
+          path: registry
+
+      - uses: actions/checkout@v7
+        if: steps.check-secrets.outputs.enabled == 'true'
+        with:
+          repository: ${{ inputs.build-kit-repo }}
+          ref: ${{ inputs.build-kit-ref }}
+          path: build-kit
+
+      - uses: actions/download-artifact@v8
+        if: steps.check-secrets.outputs.enabled == 'true'
+        with:
+          pattern: deb-dist-*
+          path: registry/deb/dist
+          merge-multiple: true
+
+      - name: Install APT & archive tools
+        if: steps.check-secrets.outputs.enabled == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt-utils dpkg-dev gnupg jq xz-utils libarchive-tools
+
+      - name: Import GPG signing key
+        if: steps.check-secrets.outputs.enabled == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          if [[ $GPG_PRIVATE_KEY == *"BEGIN PGP PRIVATE KEY BLOCK"* ]]; then
+            gpg --batch --import <<< "$GPG_PRIVATE_KEY"
+          else
+            base64 -d <<< "$GPG_PRIVATE_KEY" | gpg --batch --import
+          fi
+          key_id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+          [[ -n $key_id ]] || { echo "No secret key imported" >&2; exit 1; }
+          echo "GPG_KEY_ID=$key_id" >> "$GITHUB_ENV"
+
+      - name: Publish APT repository to Cloudflare R2
+        if: steps.check-secrets.outputs.enabled == 'true'
+        run: |
+          mkdir -p "$PWD/attest-artifacts" "$PWD/dist-snapshot"
+          cp -a registry/deb/dist/*.deb "$PWD/dist-snapshot/" 2>/dev/null || true
+          DEB_ROOT="$PWD/registry/deb" ATTEST_DIR="$PWD/attest-artifacts" bash build-kit/backends/deb/publish.sh
+
+      - name: Attest package provenance
+        if: steps.check-secrets.outputs.enabled == 'true' && hashFiles('attest-artifacts/*') != ''
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: attest-artifacts/*
+
+      - name: Sync deb shards to WebSite-Kit
+        if: steps.check-secrets.outputs.enabled == 'true' && secrets.WEBSITE_KIT_PUSH_TOKEN != ''
+        env:
+          WEBSITE_KIT_PUSH_TOKEN: ${{ secrets.WEBSITE_KIT_PUSH_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${WEBSITE_KIT_PUSH_TOKEN}@github.com/${{ inputs.website-kit-repo }}.git" website-kit
+          bash build-kit/backends/deb/gen_website_data.sh \
+            --registry-root registry \
+            --website-data-dir website-kit/src/_data \
+            --dist-dir "$PWD/dist-snapshot" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          (
+            cd website-kit
+            git config user.name "Lilithya"
+            git config user.email "me@lilithya.su"
+            git add src/_data/repos/deb.json src/_data/packageDetails/deb
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(deb): sync package data from Registry@${{ needs.matrix.outputs.sha }}"
+              for _ in 1 2 3; do
+                git pull --rebase && git push && break
+                sleep 3
+              done
+            fi
+          )
+
+      - name: Commit deb/versions.json and update Registry README
+        if: steps.check-secrets.outputs.enabled == 'true'
+        run: |
+          built=$(cd registry/deb/dist/manifest && ls | cut -d@ -f1,2 | sort -u | tr '\n' ' ')
+          msg="chore(deb): publish ${built% }"
+          cp registry/deb/versions.json "$RUNNER_TEMP/versions.json"
+          wdata_args=()
+          [[ -d website-kit/src/_data ]] && wdata_args=(--website-data-dir "$PWD/website-kit/src/_data")
+
+          cd registry
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for _ in 1 2 3; do
+            git fetch -q origin "$GITHUB_REF_NAME"
+            git reset -q --hard FETCH_HEAD
+            cp "$RUNNER_TEMP/versions.json" deb/versions.json
+            bash ../build-kit/scripts/registry/update_readme.sh \
+              --registry-root . \
+              "${wdata_args[@]}" \
+              --pages-domain "${{ inputs.pages-domain }}"
+            git add deb/versions.json README.md
+            if git diff --cached --quiet; then
+              exit 0
+            fi
+            git commit -q -m "$msg"
+            git push -q origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep 5
+          done
+          exit 1

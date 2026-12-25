@@ -178,6 +178,42 @@ Requires `CACHIX_AUTH_TOKEN` (write access to the `akaere` Cachix cache). Separa
 
 With `update-inputs: true` (the daily run) it runs `nix flake update` on `nix/`; if the refreshed lock equals the committed one, everything is already cached and the run stops there. Otherwise it builds every `packages.x86_64-linux` attribute (`--keep-going`, so one log shows every failure), `cachix push`es their runtime closures — not build-time intermediates, which would only burn cache quota — and then commits `nix/flake.lock` with the default token (`git pull --rebase` first, since a long build outlives main's HEAD). The ordering is the point: a flake package's store path is a function of the exact upstream rev plus upstream's own lock, so consumers only hit the cache by following Registry's inputs (`inputs.omp.follows = "akaere/omp"`), and the lock only ever advances to a state whose every package is already in the cache. Any build failure fails the run before the push and leaves the previous lock in place. With `update-inputs: false` (pushes touching `nix/`) it builds what the lock pins, locking only newly added inputs. Runs are serialized through a `concurrency` group so two lock commits never race.
 
+### `deb-repo.yml` — multi-arch `.deb` packaging, container tests, and signed APT repo
+
+```yaml
+# Registry/.github/workflows/deb-repo.yml
+on:
+  pull_request:
+    paths: ["deb/**", "!deb/versions.json", "!deb/**/*.md", ".github/workflows/deb-repo.yml"]
+  push:
+    paths: ["deb/**", "!deb/versions.json", "!deb/**/*.md", ".github/workflows/deb-repo.yml"]
+  schedule:
+    - cron: "20 3 * * *"
+  workflow_dispatch:
+    inputs:
+      packages:
+        required: false
+        type: string
+      force-rebuild:
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  deb-repo:
+    uses: Akaere-s-Packages/workflow-build-kit/.github/workflows/deb-repo.yml@main
+    with:
+      packages: ${{ inputs.packages }}
+      force-rebuild: ${{ inputs.force-rebuild }}
+      base-sha: ${{ github.event.pull_request.base.sha || github.event.before }}
+    secrets: inherit
+```
+
+Builds and verifies official upstream pre-built binaries wrapped via `nFPM` (`Registry/deb/packages/<name>/{package.sh,nfpm.yaml}`, orchestrated by `backends/deb/*.sh`) on native `ubuntu-24.04` (`amd64`) and `ubuntu-24.04-arm` (`arm64`) runners, tests installation/runtime/purge in clean `debian:13` and `ubuntu:24.04` containers, verifies end-to-end signed APT repository installation, and (on `main` / `schedule` / `workflow_dispatch` when `R2_*` and `GPG_PRIVATE_KEY` secrets are present) publishes to `s3://$R2_BUCKET/deb/`, generates GitHub Artifact Attestations, updates `deb/versions.json`, syncs `WebSite-Kit`'s `src/_data/{repos/deb.json,packageDetails/deb/*.json}` shards, and refreshes `Registry/README.md`.
+
 ## `scripts/`
 
 Distro-agnostic orchestration, organized by pipeline stage — nothing here ever invokes a distro-specific tool directly (see `backends/` below). Every script can run standalone outside a workflow (only depends on standard command-line tools: `bash`/`jq`/`curl`/`git`/`gh`/`gpg`, no extra package dependencies beyond those):

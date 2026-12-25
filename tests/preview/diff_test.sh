@@ -59,4 +59,30 @@ grep -q '/usr/bin/foo' <<< "$small_body" || {
   exit 1
 }
 
+# --- sharded /packageDetails/<distro>/<name>.json lookup ---
+mkdir -p "$tmp/site/packageDetails/deb"
+jq -n '{files: [{path: "/usr/bin/storcli", size_bytes: 100}], package_size_bytes: 100}' \
+  > "$tmp/site/packageDetails/deb/storcli.json"
+jq -n '{files: [{path: "/usr/bin/storcli", size_bytes: 150}, {path: "/usr/bin/storcli-legacy", size_bytes: 80}], package_size_bytes: 230}' \
+  > "$tmp/new_storcli.json"
+
+deb_body="$("$repo_root/scripts/preview/diff.sh" \
+  --distro deb --name storcli --old-version 007.3811.0000-1 --new-version 007.3811.0000-2 \
+  --build-status success --job-url https://example.com/job \
+  --file-list "$tmp/new_storcli.json" \
+  --published-base-url "file://$tmp/site" 2>/dev/null)"
+
+grep -q '### 📦 deb/storcli build preview' <<< "$deb_body" || {
+  echo "FAIL: expected deb/storcli heading in diff output: $deb_body" >&2
+  exit 1
+}
+grep -q '| added | `/usr/bin/storcli-legacy` | +80 B |' <<< "$deb_body" || {
+  echo "FAIL: expected added storcli-legacy row against sharded baseline: $deb_body" >&2
+  exit 1
+}
+grep -q '| changed | `/usr/bin/storcli` | +50 B |' <<< "$deb_body" || {
+  echo "FAIL: expected changed storcli row against sharded baseline: $deb_body" >&2
+  exit 1
+}
+
 echo "PASS: diff.sh caps comment body under GitHub's 65536-char limit"

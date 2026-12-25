@@ -910,8 +910,11 @@ jobs:
           if git diff --cached --quiet; then
             echo "no data changes"
           else
-            git commit -m "chore: sync package data from Registry@${{ github.sha }}"
-            git push
+            git commit -m "chore(archlinux): sync package data from Registry@${{ github.sha }}"
+            for _ in 1 2 3; do
+              git pull --rebase && git push && break
+              sleep 3
+            done
           fi
 
   update-readme:
@@ -951,7 +954,10 @@ jobs:
             echo "no README changes"
           else
             git commit -m "chore: update package table"
-            git push
+            for _ in 1 2 3; do
+              git pull --rebase && git push && break
+              sleep 3
+            done
           fi
 
   notify-failures:

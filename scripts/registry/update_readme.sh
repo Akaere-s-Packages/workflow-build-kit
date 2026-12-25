@@ -3,11 +3,8 @@ set -euo pipefail
 
 # Regenerate the package table in Registry/README.md between the
 # PACKAGE_TABLE:START/END markers, leaving the rest of the file untouched.
-# Distro-agnostic — the table columns (name/distro/source/version/
-# autoupdate/last-updated/details link) are generic across every backend.
-#
-# README.md must already contain both marker lines once, by hand, before
-# the first run — this script only ever replaces what's between them.
+# Includes both <distro>/<type>/<name>/<name>.toml entries and any deb/
+# packages tracked under deb/packages/<name>/package.sh.
 #
 # Usage:
 #   update_readme.sh --registry-root <Registry checkout>
@@ -40,21 +37,27 @@ fi
 rows_file="$(mktemp)"
 trap 'rm -f "$rows_file"' EXIT
 
+lookup_last_updated() {
+  local distro="$1" name="$2"
+  local lu=""
+  if [[ -n "$website_data_dir" ]]; then
+    local p="$website_data_dir/packageDetails/$distro/$name.json"
+    [[ -f "$p" ]] || p="$website_data_dir/packageDetails/$name.json"
+    if [[ -f "$p" ]]; then
+      lu="$(jq -r '.last_updated // empty' "$p" 2>/dev/null || true)"
+    fi
+  fi
+  if [[ -n "$lu" ]]; then
+    echo "${lu:0:10}"
+  else
+    echo "-"
+  fi
+}
+
 toml_paths=()
 shopt -s nullglob
 for f in "$registry_root"/*/*/*/*.toml; do toml_paths+=("$f"); done
 shopt -u nullglob
-# A plain `sort` on the full path string is WRONG here: comparing
-# ".../samsung-unified-driver/..." against
-# ".../samsung-unified-driver-common/..." byte-for-byte, "-" (0x2D) sorts
-# BEFORE "/" (0x2F), so the flat string sort would put "-common" ahead of
-# the plain "samsung-unified-driver" entry — a real mismatch against
-# Python's pathlib, which compares paths by PARTS (a tuple of segments),
-# not as one flat string, so the shorter segment always sorts first.
-# Replacing "/" with a byte that sorts below any real filename character
-# before sorting (then converting back) makes every segment boundary
-# compare as "less than" any content within a segment, matching that
-# component-wise ordering exactly.
 mapfile -t toml_paths < <(printf '%s\n' "${toml_paths[@]:-}" | tr '/' '\001' | LC_ALL=C sort | tr '\001' '/')
 
 row_count=0
@@ -70,27 +73,48 @@ for toml_path in "${toml_paths[@]:-}"; do
   autoupdate="no"
   [[ "$(jq -r '.autoupdate // false' <<<"$fields_json")" == "true" ]] && autoupdate="yes"
 
-  last_updated="-"
-  if [[ -n "$website_data_dir" && -f "$website_data_dir/packageDetails/$name.json" ]]; then
-    lu="$(jq -r '.last_updated // empty' "$website_data_dir/packageDetails/$name.json" 2>/dev/null || true)"
-    [[ -n "$lu" ]] && last_updated="${lu:0:10}"
-  fi
+  last_updated="$(lookup_last_updated "$distro" "$name")"
 
   base=""
   [[ -n "$pages_domain" ]] && base="https://$pages_domain"
-  link="${base}/packages/${name}/"
+  link="${base}/packages/${distro}/${name}/"
 
   echo "| $name | $distro | $source_type | $version | $autoupdate | $last_updated | [details]($link) |" >> "$rows_file"
   row_count=$((row_count + 1))
 done
 
+# Include deb/packages/<name>/package.sh entries when present in Registry.
+deb_pkg_scripts=()
+shopt -s nullglob
+for f in "$registry_root"/deb/packages/*/package.sh; do deb_pkg_scripts+=("$f"); done
+shopt -u nullglob
+if (( ${#deb_pkg_scripts[@]} > 0 )); then
+  mapfile -t deb_pkg_scripts < <(printf '%s\n' "${deb_pkg_scripts[@]}" | tr '/' '\001' | LC_ALL=C sort | tr '\001' '/')
+  deb_versions_file="$registry_root/deb/versions.json"
+  for pkg_sh in "${deb_pkg_scripts[@]}"; do
+    name="$(basename "$(dirname "$pkg_sh")")"
+    [[ "$name" == _* ]] && continue
+    version="-"
+    if [[ -f "$deb_versions_file" ]]; then
+      v="$(jq -r --arg p "$name" '.[$p][0] // empty' "$deb_versions_file" 2>/dev/null || true)"
+      [[ -n "$v" ]] && version="$v"
+    fi
+    autoupdate="no"
+    grep -qE '^[[:space:]]*UPSTREAM=[^[:space:]]+' "$pkg_sh" && autoupdate="yes"
+
+    last_updated="$(lookup_last_updated "deb" "$name")"
+    base=""
+    [[ -n "$pages_domain" ]] && base="https://$pages_domain"
+    link="${base}/packages/deb/${name}/"
+
+    echo "| $name | deb | nfpm | $version | $autoupdate | $last_updated | [details]($link) |" >> "$rows_file"
+    row_count=$((row_count + 1))
+  done
+fi
+
 table_md="| Package | Distro | Source | Version | Autoupdate | Last Updated | Details |"$'\n'"|---|---|---|---|---|---|---|"
 [[ -s "$rows_file" ]] && table_md+=$'\n'"$(cat "$rows_file")"
 
-# Trailing-newline-preserving read: a plain `$(cat file)` unconditionally
-# strips ALL trailing newlines, which would silently change whatever
-# comes after the END marker in the real file. Appending then stripping a
-# sentinel character keeps them exactly as they were.
 old_text="$(cat "$readme_path"; printf x)"
 old_text="${old_text%x}"
 

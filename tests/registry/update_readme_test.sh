@@ -40,9 +40,7 @@ set -e
 grep -q "must already contain" /tmp/no_markers_out || fail "expected marker-requirement error"
 rm -f /tmp/no_markers_out
 
-# --- normal run: table generated, ordering matches path-component
-# comparison (foo before foo-common — the flat-string-sort trap this
-# guards, see detect_changed_packages_test.sh for the real-world case) ---
+# --- normal run: table generated with /packages/<distro>/<name>/ detail URLs ---
 "$script" --registry-root "$reg" --pages-domain example.com > /tmp/update_readme_out
 grep -q "updated README.md package table (2 packages)" /tmp/update_readme_out || fail "expected update message: $(cat /tmp/update_readme_out)"
 rm -f /tmp/update_readme_out
@@ -51,7 +49,7 @@ foo_line="$(grep '| foo ' "$reg/README.md")"
 foo_common_line="$(grep '| foo-common ' "$reg/README.md")"
 [[ "$foo_line" == *"| archlinux | aur | 1.0-1 | yes |"* ]] || fail "foo row: $foo_line"
 [[ "$foo_common_line" == *"| archlinux | aur | 2.0-1 | no |"* ]] || fail "foo-common row: $foo_common_line"
-[[ "$foo_line" == *"[details](https://example.com/packages/foo/)"* ]] || fail "foo details link: $foo_line"
+[[ "$foo_line" == *"[details](https://example.com/packages/archlinux/foo/)"* ]] || fail "foo details link: $foo_line"
 
 foo_pos="$(grep -n '| foo ' "$reg/README.md" | cut -d: -f1)"
 foo_common_pos="$(grep -n '| foo-common ' "$reg/README.md" | cut -d: -f1)"
@@ -66,5 +64,20 @@ out2="$("$script" --registry-root "$reg" --pages-domain example.com)"
 [[ "$out2" == "README.md package table already up to date" ]] || fail "expected no-op message, got: $out2"
 after_hash="$(sha256sum "$reg/README.md")"
 [[ "$before_hash" == "$after_hash" ]] || fail "README.md should be byte-identical after a no-op run"
+
+# --- deb/ entries + sharded website_data_dir lookup ---
+mkdir -p "$reg/deb/packages/storcli" "$reg/deb/packages/y-cruncher" "$tmp/wdata/packageDetails/deb"
+printf '%s\n' 'ARCHS=(amd64 arm64)' 'BRANCHES=(007)' > "$reg/deb/packages/storcli/package.sh"
+printf '%s\n' 'UPSTREAM=Mysticial/y-cruncher' 'ARCHS=(amd64)' 'BRANCHES=(0)' > "$reg/deb/packages/y-cruncher/package.sh"
+jq -n '{"storcli":["007.3811.0000-1"],"y-cruncher":["0.8.7.9547-1"]}' > "$reg/deb/versions.json"
+jq -n '{last_updated:"2026-12-25T10:00:00Z"}' > "$tmp/wdata/packageDetails/deb/storcli.json"
+
+"$script" --registry-root "$reg" --website-data-dir "$tmp/wdata" --pages-domain example.com >/dev/null
+storcli_line="$(grep '| storcli | deb |' "$reg/README.md")"
+yc_line="$(grep '| y-cruncher | deb |' "$reg/README.md")"
+[[ "$storcli_line" == *"| storcli | deb | nfpm | 007.3811.0000-1 | no | 2026-12-25 | [details](https://example.com/packages/deb/storcli/) |"* ]] \
+  || fail "storcli deb row: $storcli_line"
+[[ "$yc_line" == *"| y-cruncher | deb | nfpm | 0.8.7.9547-1 | yes | - | [details](https://example.com/packages/deb/y-cruncher/) |"* ]] \
+  || fail "y-cruncher deb row: $yc_line"
 
 echo "update_readme.sh tests passed"
