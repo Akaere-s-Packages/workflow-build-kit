@@ -49,6 +49,9 @@ first_added_date() {
 }
 
 # Extract [{"path": "/...", "size_bytes": N}, ...] from a .deb archive using bsdtar.
+# Uses paired `LC_ALL=C bsdtar -tvf` (type + size) and `LC_ALL=C bsdtar -tf`
+# (raw member path) so non-English locale date tokens never drop columns and
+# symlink/hardlink suffixes (` -> target` / ` link to target`) never pollute paths.
 extract_deb_files() {
   local deb_file="$1"
   local tmp_extract
@@ -61,14 +64,15 @@ extract_deb_files() {
     echo '[]'
     return 0
   fi
-  bsdtar -tvf "$data_tar" | awk '
+  LC_ALL=C bsdtar -tvf "$data_tar" | awk '{ print substr($1, 1, 1) "\t" $5 }' > "$tmp_extract/meta.tsv"
+  LC_ALL=C bsdtar -tf "$data_tar" > "$tmp_extract/paths.txt"
+  paste "$tmp_extract/meta.tsv" "$tmp_extract/paths.txt" | awk -F'\t' '
     {
-      if (NF < 9) next
-      mode = $1
-      size = $5
-      path = $9
-      for (i = 10; i <= NF; i++) path = path " " $i
-      if (substr(mode, 1, 1) == "d") next
+      kind = $1
+      size = $2
+      path = $3
+      for (i = 4; i <= NF; i++) path = path "\t" $i
+      if (kind == "d") next
       sub(/^\.\//, "", path)
       sub(/^\//, "", path)
       if (path == "" || path == ".") next
@@ -76,7 +80,7 @@ extract_deb_files() {
     }
   ' | jq -R -s '
     split("\n") | map(select(length > 0)) | map(split("\t"))
-    | map({path: ("/" + .[1]), size_bytes: (.[0] | tonumber)})
+    | map({path: ("/" + (.[1:] | join("\t"))), size_bytes: (.[0] | tonumber)})
   '
   rm -rf "$tmp_extract"
 }
@@ -167,11 +171,19 @@ for name in "${pkg_names[@]}"; do
     shopt -s nullglob
     for arch in "${ARCHS[@]}"; do
       if [[ -n "$published_ver" ]]; then
-        matches=("$dist_dir/${name}_${published_ver}_${arch}.deb")
+        matches=(
+          "$dist_dir/${name}_${published_ver}_${arch}.deb"
+          "$dist_dir/${name}_"[0-9]*":${published_ver}_${arch}.deb"
+        )
       else
-        matches=("$dist_dir/${name}_"*"_${arch}.deb")
+        matches=("$dist_dir/${name}_"*"-${RELEASE}_${arch}.deb")
       fi
-      [[ ${#matches[@]} -ge 1 && -f "${matches[0]}" ]] && built_debs+=("${arch}:${matches[0]}")
+      for cand in "${matches[@]}"; do
+        if [[ -f "$cand" ]]; then
+          built_debs+=("${arch}:${cand}")
+          break
+        fi
+      done
     done
     shopt -u nullglob
   fi

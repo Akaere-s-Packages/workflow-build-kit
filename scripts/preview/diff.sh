@@ -83,24 +83,35 @@ fetch_published() {
   local base_url="$1" pkg_distro="$2" pkg_name="$3"
   local url="${base_url%/}/packageDetails/${pkg_distro}/${pkg_name}.json"
   local legacy_url="${base_url%/}/packageDetails/${pkg_name}.json"
-  local body_file err_file http_code
+  local body_file err_file http_code="" curl_rc=0
   body_file="$(mktemp)"
   err_file="$(mktemp)"
 
-  if http_code="$(fetch_one_url "$url" "$body_file" "$err_file")"; then
-    :
-  else
+  http_code="$(fetch_one_url "$url" "$body_file" "$err_file")" || curl_rc=$?
+
+  # Fallback to flat /packageDetails/<name>.json during index transition for archlinux:
+  # - HTTP 404 on http(s)://
+  # - curl exit 37 (CURLE_FILE_COULDNT_READ_FILE) on file://
+  if [[ "$pkg_distro" == "archlinux" ]] &&
+    [[ ( $curl_rc -eq 0 && "$http_code" == "404" ) || ( "$base_url" == file://* && $curl_rc -eq 37 ) ]]; then
+    : > "$body_file"
+    : > "$err_file"
+    curl_rc=0
+    http_code="$(fetch_one_url "$legacy_url" "$body_file" "$err_file")" || curl_rc=$?
+  fi
+
+  if (( curl_rc != 0 )); then
+    # Missing file:// target (exit 37) means the package has no published baseline yet (equivalent to 404).
+    if [[ "$base_url" == file://* && $curl_rc -eq 37 ]]; then
+      rm -f "$body_file" "$err_file"
+      return
+    fi
     echo "::warning::couldn't fetch published data for ${pkg_distro}/${pkg_name} ($(cat "$err_file")), diffing against nothing" >&2
     rm -f "$body_file" "$err_file"
     return
   fi
 
-  # Fallback to flat /packageDetails/<name>.json during index transition for archlinux
-  if [[ ( "$http_code" == "404" || ( "$http_code" == "000" && "$base_url" == file://* ) ) && "$pkg_distro" == "archlinux" ]]; then
-    http_code="$(fetch_one_url "$legacy_url" "$body_file" "$err_file" || true)"
-  fi
-  # curl returns 000 with exit 0 on a successful file:// read on some builds, or 000 with nonzero on missing file;
-  # normalize non-empty valid file:// payload to 200.
+  # curl returns 000 with exit 0 on a successful file:// read; normalize non-empty payload to 200.
   if [[ "$base_url" == file://* && -s "$body_file" ]]; then
     http_code="200"
   fi

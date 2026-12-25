@@ -173,11 +173,63 @@ branch_of() {
   return 1
 }
 
+deb_version_gt_awk() {
+  awk -v a="$1" -v b="$2" '
+    function ord_deb(c,    o) {
+      if (c == "~") return -2
+      if (c == "") return -1
+      o = index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", c)
+      if (o > 0) return o
+      return 100 + index(" !\"#$%&'\''()*+,-./:;<=>?@[\\]^_`{|}~", c)
+    }
+    function cmp_part(x, y,    ix, iy, lx, ly, cx, cy, nx, ny, ox, oy) {
+      ix = 1; iy = 1; lx = length(x); ly = length(y)
+      while (ix <= lx || iy <= ly) {
+        while ((ix <= lx && substr(x, ix, 1) !~ /[0-9]/) || (iy <= ly && substr(y, iy, 1) !~ /[0-9]/)) {
+          cx = (ix <= lx && substr(x, ix, 1) !~ /[0-9]/) ? substr(x, ix, 1) : ""
+          cy = (iy <= ly && substr(y, iy, 1) !~ /[0-9]/) ? substr(y, iy, 1) : ""
+          if (cx == "" && cy == "") break
+          ox = ord_deb(cx); oy = ord_deb(cy)
+          if (ox != oy) return (ox > oy) ? 1 : -1
+          if (cx != "") ix++
+          if (cy != "") iy++
+        }
+        nx = ""; ny = ""
+        while (ix <= lx && substr(x, ix, 1) ~ /[0-9]/) { nx = nx substr(x, ix, 1); ix++ }
+        while (iy <= ly && substr(y, iy, 1) ~ /[0-9]/) { ny = ny substr(y, iy, 1); iy++ }
+        sub(/^0+/, "", nx); sub(/^0+/, "", ny)
+        if (length(nx) != length(ny)) return (length(nx) > length(ny)) ? 1 : -1
+        if (nx != ny) return (nx > ny) ? 1 : -1
+      }
+      return 0
+    }
+    function split_ver(v, out,    colon, dash, i) {
+      colon = index(v, ":")
+      if (colon > 0) { out["e"] = substr(v, 1, colon - 1) + 0; v = substr(v, colon + 1) }
+      else { out["e"] = 0 }
+      dash = 0
+      for (i = length(v); i >= 1; i--) {
+        if (substr(v, i, 1) == "-") { dash = i; break }
+      }
+      if (dash > 0) { out["u"] = substr(v, 1, dash - 1); out["r"] = substr(v, dash + 1) }
+      else { out["u"] = v; out["r"] = "0" }
+    }
+    BEGIN {
+      split_ver(a, va); split_ver(b, vb)
+      if (va["e"] != vb["e"]) exit (va["e"] > vb["e"] ? 0 : 1)
+      c = cmp_part(va["u"], vb["u"])
+      if (c != 0) exit (c > 0 ? 0 : 1)
+      c = cmp_part(va["r"], vb["r"])
+      exit (c > 0 ? 0 : 1)
+    }
+  '
+}
+
 version_gt() {
   if command -v dpkg >/dev/null 2>&1; then
     dpkg --compare-versions "$1" gt "$2"
   else
-    [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
+    deb_version_gt_awk "$1" "$2"
   fi
 }
 

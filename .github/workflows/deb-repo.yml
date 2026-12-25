@@ -99,6 +99,8 @@ jobs:
       matrix: ${{ steps.compute.outputs.matrix }}
       repo: ${{ steps.compute.outputs.repo }}
       sha: ${{ steps.compute.outputs.sha }}
+      has_retired: ${{ steps.compute.outputs.has_retired }}
+      retired: ${{ steps.compute.outputs.retired }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -124,11 +126,29 @@ jobs:
           sha=$(git -C registry rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+          retired=""
+          if [[ -f "$DEB_ROOT/versions.json" ]]; then
+            retired=$(jq -r 'keys[]' "$DEB_ROOT/versions.json" | while read -r name; do
+              [[ -n "$name" ]] || continue
+              [[ -f "$DEB_ROOT/packages/$name/package.sh" ]] || echo "$name"
+            done | xargs)
+          fi
+          if [[ -n "$retired" ]]; then
+            echo "has_retired=true" >> "$GITHUB_OUTPUT"
+            echo "retired=$retired" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_retired=false" >> "$GITHUB_OUTPUT"
+            echo "retired=" >> "$GITHUB_OUTPUT"
+          fi
+
           if [[ $EVENT_NAME == "schedule" || $EVENT_NAME == "workflow_dispatch" ]]; then
             vfile="$DEB_ROOT/versions.json"
             [[ $FORCE_REBUILD == "true" ]] && vfile="/dev/null"
-            # shellcheck disable=SC2086
-            matrix=$(VERSIONS_FILE="$vfile" bash build-kit/backends/deb/check.sh $INPUT_PACKAGES)
+            pkgs=()
+            if [[ -n ${INPUT_PACKAGES:-} ]]; then
+              read -ra pkgs <<<"$INPUT_PACKAGES"
+            fi
+            matrix=$(VERSIONS_FILE="$vfile" bash build-kit/backends/deb/check.sh "${pkgs[@]}")
             echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
             echo "repo=true" >> "$GITHUB_OUTPUT"
           elif [[ $EVENT_NAME == "pull_request" ]]; then
@@ -149,6 +169,7 @@ jobs:
       - name: Write matrix summary
         env:
           MATRIX: ${{ steps.compute.outputs.matrix }}
+          RETIRED: ${{ steps.compute.outputs.retired }}
         run: |
           {
             echo "### DEB Build Matrix"
@@ -156,6 +177,10 @@ jobs:
               echo "_No package builds needed._"
             else
               jq -r '.[] | "- `\(.package)` `\(.version)` (`\(.arch)`)"' <<< "$MATRIX"
+            fi
+            if [[ -n ${RETIRED:-} ]]; then
+              echo ""
+              echo "**Retired packages to prune:** \`$RETIRED\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -251,9 +276,33 @@ jobs:
           export GPG_KEY_ID
           GPG_KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
 
+          shopt -s nullglob
+          expected_manifests=("$DEB_ROOT"/dist/manifest/*@*@*)
+          shopt -u nullglob
+          if (( ${#expected_manifests[@]} == 0 )); then
+            echo "error: no built manifests found in $DEB_ROOT/dist/manifest" >&2
+            exit 1
+          fi
+
           repo_out="$RUNNER_TEMP/apt-repo"
           ver_out="$RUNNER_TEMP/versions.json"
-          REPO_DEST="$repo_out" VERSIONS_FILE="$ver_out" bash build-kit/backends/deb/publish.sh
+          verify_attest="$RUNNER_TEMP/verify-attest"
+          mkdir -p "$repo_out" "$verify_attest"
+
+          # Seed already-published intra-repo deb dependencies from the live repository
+          # so PRs touching only a dependent package B still satisfy A during repo-verify.
+          bash build-kit/backends/deb/seed_intra_deps.sh "$repo_out" "https://repo.lilithya.su"
+
+          REPO_DEST="$repo_out" VERSIONS_FILE="$ver_out" ATTEST_DIR="$verify_attest" \
+            bash build-kit/backends/deb/publish.sh
+
+          # Refuse to pass silently if publish.sh dropped any built release.
+          for m in "${expected_manifests[@]}"; do
+            if [[ ! -e "$m" ]]; then
+              echo "error: publish.sh dropped $(basename "$m") during repo-verify (missing arch or unsatisfied intra-repo dependency)" >&2
+              exit 1
+            fi
+          done
 
           source build-kit/backends/deb/lib.sh
           shopt -s nullglob
@@ -279,13 +328,13 @@ jobs:
           done
           shopt -u nullglob
 
-          # Also smoke-test website data generation against the newly built debs
+          # Smoke-test website data generation against the published/attested debs
           mkdir -p "$RUNNER_TEMP/website_data"
           cp "$ver_out" "$DEB_ROOT/versions.json"
           bash build-kit/backends/deb/gen_website_data.sh \
             --registry-root registry \
             --website-data-dir "$RUNNER_TEMP/website_data" \
-            --dist-dir "$DEB_ROOT/dist" \
+            --dist-dir "$verify_attest" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           {
@@ -312,9 +361,14 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [matrix, build, repo-verify]
+    needs: [lint, matrix, build, repo-verify]
     if: >-
-      needs.matrix.outputs.matrix != '[]' &&
+      always() &&
+      !cancelled() &&
+      needs.lint.result == 'success' &&
+      needs.matrix.result == 'success' &&
+      (needs.matrix.outputs.matrix != '[]' || needs.matrix.outputs.has_retired == 'true') &&
+      (needs.matrix.outputs.matrix == '[]' || (needs.build.result == 'success' && needs.repo-verify.result == 'success')) &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
        github.event_name == 'schedule' ||
        github.event_name == 'workflow_dispatch')
@@ -362,7 +416,7 @@ jobs:
           path: build-kit
 
       - uses: actions/download-artifact@v8
-        if: steps.check-secrets.outputs.enabled == 'true'
+        if: steps.check-secrets.outputs.enabled == 'true' && needs.matrix.outputs.matrix != '[]'
         with:
           pattern: deb-dist-*
           path: registry/deb/dist
@@ -393,16 +447,17 @@ jobs:
 
       - name: Publish APT repository to Cloudflare R2
         if: steps.check-secrets.outputs.enabled == 'true'
+        env:
+          ALLOW_EMPTY_PUBLISH: ${{ needs.matrix.outputs.has_retired == 'true' && 'true' || 'false' }}
         run: |
-          mkdir -p "$PWD/attest-artifacts" "$PWD/dist-snapshot"
-          cp -a registry/deb/dist/*.deb "$PWD/dist-snapshot/" 2>/dev/null || true
+          mkdir -p "$PWD/attest-artifacts" registry/deb/dist
           DEB_ROOT="$PWD/registry/deb" ATTEST_DIR="$PWD/attest-artifacts" bash build-kit/backends/deb/publish.sh
 
       - name: Attest package provenance
-        if: steps.check-secrets.outputs.enabled == 'true' && hashFiles('attest-artifacts/*') != ''
+        if: steps.check-secrets.outputs.enabled == 'true' && hashFiles('attest-artifacts/*.deb') != ''
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: attest-artifacts/*
+          subject-path: attest-artifacts/*.deb
 
       - name: Sync deb shards to WebSite-Kit
         if: steps.check-secrets.outputs.enabled == 'true' && secrets.WEBSITE_KIT_PUSH_TOKEN != ''
@@ -410,30 +465,52 @@ jobs:
           WEBSITE_KIT_PUSH_TOKEN: ${{ secrets.WEBSITE_KIT_PUSH_TOKEN }}
         run: |
           git clone "https://x-access-token:${WEBSITE_KIT_PUSH_TOKEN}@github.com/${{ inputs.website-kit-repo }}.git" website-kit
-          bash build-kit/backends/deb/gen_website_data.sh \
-            --registry-root registry \
-            --website-data-dir website-kit/src/_data \
-            --dist-dir "$PWD/dist-snapshot" \
-            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          (
-            cd website-kit
-            git config user.name "Lilithya"
-            git config user.email "me@lilithya.su"
-            git add src/_data/repos/deb.json src/_data/packageDetails/deb
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(deb): sync package data from Registry@${{ needs.matrix.outputs.sha }}"
-              for _ in 1 2 3; do
-                git pull --rebase && git push && break
-                sleep 3
-              done
+          git -C website-kit config user.name "Lilithya"
+          git -C website-kit config user.email "me@lilithya.su"
+          default_branch=$(git -C website-kit symbolic-ref --short HEAD)
+          pushed=false
+          for _ in 1 2 3; do
+            git -C website-kit fetch -q origin "$default_branch"
+            git -C website-kit reset -q --hard FETCH_HEAD
+            bash build-kit/backends/deb/gen_website_data.sh \
+              --registry-root registry \
+              --website-data-dir website-kit/src/_data \
+              --dist-dir "$PWD/attest-artifacts" \
+              --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            git -C website-kit add src/_data/repos/deb.json src/_data/packageDetails/deb
+            if git -C website-kit diff --cached --quiet; then
+              pushed=true
+              break
             fi
-          )
+            git -C website-kit commit -m "chore(deb): sync package data from Registry@${{ needs.matrix.outputs.sha }}"
+            if git -C website-kit push -q origin "HEAD:$default_branch"; then
+              pushed=true
+              break
+            fi
+            sleep 3
+          done
+          [[ $pushed == true ]] || exit 1
 
       - name: Commit deb/versions.json and update Registry README
         if: steps.check-secrets.outputs.enabled == 'true'
+        env:
+          RETIRED_PKGS: ${{ needs.matrix.outputs.retired }}
         run: |
-          built=$(cd registry/deb/dist/manifest && ls | cut -d@ -f1,2 | sort -u | tr '\n' ' ')
-          msg="chore(deb): publish ${built% }"
+          shopt -s nullglob
+          attested_debs=("$PWD"/attest-artifacts/*.deb)
+          shopt -u nullglob
+          if (( ${#attested_debs[@]} > 0 )); then
+            built=$(
+              for f in "${attested_debs[@]}"; do
+                printf '%s@%s\n' "$(dpkg-deb -f "$f" Package)" "$(dpkg-deb -f "$f" Version)"
+              done | sort -u | paste -sd' ' -
+            )
+            msg="chore(deb): publish $built"
+          elif [[ -n ${RETIRED_PKGS:-} ]]; then
+            msg="chore(deb): retire $RETIRED_PKGS"
+          else
+            msg="chore(deb): refresh repository metadata"
+          fi
           cp registry/deb/versions.json "$RUNNER_TEMP/versions.json"
           wdata_args=()
           [[ -d website-kit/src/_data ]] && wdata_args=(--website-data-dir "$PWD/website-kit/src/_data")

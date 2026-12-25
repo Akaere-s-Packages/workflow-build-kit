@@ -28,6 +28,7 @@ make_fake_deb() {
   chmod 0755 "$d/root/usr/bin/$pkg"
   printf 'hello world\n' > "$d/root/usr/share/demo/File With Spaces.txt"
   ln -s "/usr/bin/$pkg" "$d/root/usr/bin/${pkg}-link"
+  ln "$d/root/usr/bin/$pkg" "$d/root/usr/bin/${pkg}-hard"
 
   cat > "$d/ctrl/control" <<EOF
 Package: $pkg
@@ -86,7 +87,7 @@ jq -n '{repo:"deb", name:"old-retired"}' > "$tmp/wdata/packageDetails/deb/old-re
 make_fake_deb "$tmp/dist/demo-multi_1.2.3-1_amd64.deb" "demo-multi" "1.2.3-1" "amd64"
 make_fake_deb "$tmp/dist/demo-multi_1.2.3-1_arm64.deb" "demo-multi" "1.2.3-1" "arm64"
 
-"$script" \
+LC_ALL=zh_CN.UTF-8 "$script" \
   --registry-root "$reg" \
   --website-data-dir "$tmp/wdata" \
   --dist-dir "$tmp/dist" \
@@ -101,8 +102,14 @@ detail="$tmp/wdata/packageDetails/deb/demo-multi.json"
 [[ "$(jq '.artifacts | length' "$detail")" == "2" ]] || fail "expected 2 artifacts (amd64 + arm64)"
 [[ "$(jq -r '.dependencies[0].name + " " + .dependencies[0].constraint' "$detail")" == "libc6 (>= 2.38)" ]] \
   || fail "unexpected dependency parsing: $(jq -c '.dependencies' "$detail")"
-grep -q '/usr/share/demo/File With Spaces.txt' < <(jq -r '.files[].path' "$detail") \
-  || fail "expected path with spaces in files list: $(jq -c '.files' "$detail")"
+grep -qx '/usr/share/demo/File With Spaces.txt' < <(jq -r '.files[].path' "$detail") \
+  || fail "expected exact path with spaces in files list: $(jq -c '.files' "$detail")"
+grep -qx '/usr/bin/demo-multi' < <(jq -r '.files[].path' "$detail") \
+  || fail "expected regular binary path under non-C locale: $(jq -c '.files' "$detail")"
+grep -qx '/usr/bin/demo-multi-link' < <(jq -r '.files[].path' "$detail") \
+  || fail "expected clean symlink path without ' -> target': $(jq -c '.files' "$detail")"
+grep -qx '/usr/bin/demo-multi-hard' < <(jq -r '.files[].path' "$detail") \
+  || fail "expected clean hardlink path without ' link to target': $(jq -c '.files' "$detail")"
 [[ ! -e "$tmp/wdata/packageDetails/deb/old-retired.json" ]] || fail "expected old-retired.json to be pruned"
 [[ -f "$tmp/wdata/packageDetails/archlinux/demo-multi.json" && -f "$tmp/wdata/repos/archlinux.json" ]] \
   || fail "archlinux shards must stay completely untouched"

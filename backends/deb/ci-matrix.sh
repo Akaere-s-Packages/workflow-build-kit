@@ -9,8 +9,17 @@ all=true
 repo=true
 names=()
 
-if [[ -n $base && $base != "0000000000000000000000000000000000000000" ]] &&
-  changed=$(git -C "$REPO_ROOT" diff --name-only "$base" HEAD -- deb/ .github/workflows/deb-repo.yml 2>/dev/null); then
+if [[ -n $base && $base != "0000000000000000000000000000000000000000" ]]; then
+  diff_range="$base...HEAD"
+  if git -C "$REPO_ROOT" rev-parse --verify -q HEAD^2 >/dev/null 2>&1 &&
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$base" HEAD^1 2>/dev/null &&
+    [[ $(git -C "$REPO_ROOT" rev-parse "$base") != "$(git -C "$REPO_ROOT" rev-parse HEAD^1)" ]]; then
+    diff_range="HEAD^1...HEAD^2"
+  fi
+fi
+
+if [[ -n ${diff_range:-} ]] &&
+  changed=$(git -C "$REPO_ROOT" diff --name-only "$diff_range" -- deb/ .github/workflows/deb-repo.yml 2>/dev/null); then
   all=false
   repo=false
   while read -r f; do

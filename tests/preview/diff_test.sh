@@ -76,12 +76,54 @@ grep -q '### 📦 deb/storcli build preview' <<< "$deb_body" || {
   echo "FAIL: expected deb/storcli heading in diff output: $deb_body" >&2
   exit 1
 }
-grep -q '| added | `/usr/bin/storcli-legacy` | +80 B |' <<< "$deb_body" || {
+# shellcheck disable=SC2016
+grep -qF '| added | `/usr/bin/storcli-legacy` | +80 B |' <<< "$deb_body" || {
   echo "FAIL: expected added storcli-legacy row against sharded baseline: $deb_body" >&2
   exit 1
 }
-grep -q '| changed | `/usr/bin/storcli` | +50 B |' <<< "$deb_body" || {
+# shellcheck disable=SC2016
+grep -qF '| changed | `/usr/bin/storcli` | +50 B |' <<< "$deb_body" || {
   echo "FAIL: expected changed storcli row against sharded baseline: $deb_body" >&2
+  exit 1
+}
+
+# --- legacy flat /packageDetails/<name>.json fallback via file:// when sharded file is missing ---
+mkdir -p "$tmp/legacy_site/packageDetails"
+jq -n '{files: [{path: "/usr/bin/asusctl", size_bytes: 200}], package_size_bytes: 200}' \
+  > "$tmp/legacy_site/packageDetails/asusctl.json"
+jq -n '{files: [{path: "/usr/bin/asusctl", size_bytes: 260}], package_size_bytes: 260}' \
+  > "$tmp/new_asusctl.json"
+
+legacy_body="$("$repo_root/scripts/preview/diff.sh" \
+  --distro archlinux --name asusctl --old-version 6.0-1 --new-version 6.1-1 \
+  --build-status success --job-url https://example.com/job \
+  --file-list "$tmp/new_asusctl.json" \
+  --published-base-url "file://$tmp/legacy_site" 2>"$tmp/legacy_err.txt")"
+
+[[ ! -s "$tmp/legacy_err.txt" ]] || {
+  echo "FAIL: unexpected warning on legacy file:// fallback: $(cat "$tmp/legacy_err.txt")" >&2
+  exit 1
+}
+# shellcheck disable=SC2016
+grep -qF '| changed | `/usr/bin/asusctl` | +60 B |' <<< "$legacy_body" || {
+  echo "FAIL: expected legacy flat file:// baseline comparison: $legacy_body" >&2
+  exit 1
+}
+
+# --- brand-new package over file:// (both sharded and legacy missing): no warning ---
+new_file_body="$("$repo_root/scripts/preview/diff.sh" \
+  --distro deb --name brandnew --new-version 1.0-1 \
+  --build-status success --job-url https://example.com/job \
+  --file-list "$tmp/small_file_list.json" \
+  --published-base-url "file://$tmp/legacy_site" 2>"$tmp/new_err.txt")"
+
+[[ ! -s "$tmp/new_err.txt" ]] || {
+  echo "FAIL: unexpected warning on missing file:// baseline for new package: $(cat "$tmp/new_err.txt")" >&2
+  exit 1
+}
+# shellcheck disable=SC2016
+grep -qF '| added | `/usr/bin/foo` | +100 B |' <<< "$new_file_body" || {
+  echo "FAIL: expected added file row when file:// baseline does not exist: $new_file_body" >&2
   exit 1
 }
 

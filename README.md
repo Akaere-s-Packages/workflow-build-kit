@@ -212,7 +212,7 @@ jobs:
     secrets: inherit
 ```
 
-Builds and verifies official upstream pre-built binaries wrapped via `nFPM` (`Registry/deb/packages/<name>/{package.sh,nfpm.yaml}`, orchestrated by `backends/deb/*.sh`) on native `ubuntu-24.04` (`amd64`) and `ubuntu-24.04-arm` (`arm64`) runners, tests installation/runtime/purge in clean `debian:13` and `ubuntu:24.04` containers, verifies end-to-end signed APT repository installation, and (on `main` / `schedule` / `workflow_dispatch` when `R2_*` and `GPG_PRIVATE_KEY` secrets are present) publishes to `s3://$R2_BUCKET/deb/`, generates GitHub Artifact Attestations, updates `deb/versions.json`, syncs `WebSite-Kit`'s `src/_data/{repos/deb.json,packageDetails/deb/*.json}` shards, and refreshes `Registry/README.md`.
+Builds and verifies official upstream pre-built binaries wrapped via `nFPM` (`Registry/deb/packages/<name>/{package.sh,nfpm.yaml}`, orchestrated by `backends/deb/*.sh`) on native `ubuntu-24.04` (`amd64`) and `ubuntu-24.04-arm` (`arm64`) runners, tests installation/runtime/purge in clean `debian:12`, `debian:13`, `ubuntu:22.04`, and `ubuntu:24.04` containers, verifies end-to-end signed APT repository installation, and (on `main` / `schedule` / `workflow_dispatch` when `R2_*` and `GPG_PRIVATE_KEY` secrets are present) publishes to `s3://$R2_BUCKET/deb/`, generates GitHub Artifact Attestations, updates `deb/versions.json`, syncs `WebSite-Kit`'s `src/_data/{repos/deb.json,packageDetails/deb/*.json}` shards, and refreshes `Registry/README.md`.
 
 ## `scripts/`
 
