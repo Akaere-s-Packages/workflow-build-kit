@@ -73,7 +73,8 @@ setup_repo_tree() {
 }
 
 make_registry() {
-  local tmp="$1" reg="$tmp/registry"
+  local tmp="$1"
+  local reg="$tmp/registry"
   mkdir -p "$reg/testdistro/aur/pkg-ok" "$reg/testdistro/aur/pkg-fail-src" \
            "$reg/testdistro/aur/pkg-built" "$reg/testdistro/aur/pkg-failed-build"
   printf '%s\n' '[PACKAGES]' 'name = "pkg-ok"' 'version = "1.0-1"' 'autoupdate = true' > "$reg/testdistro/aur/pkg-ok/pkg-ok.toml"
@@ -100,8 +101,13 @@ test_gen_data_end_to_end() {
   jq -n '[{repo:"deb", name:"storcli", version:"007.3811.0000-1"}]' > "$data_dir/repos/deb.json"
   jq -n '{name:"removed-pkg"}' > "$data_dir/packageDetails/testdistro/removed-pkg.json"
 
+  # Seed pre-sharding legacy flat files to verify automatic migration + cleanup
+  jq -n '[{name:"pkg-fail-src", version:"2.0-1"}]' > "$data_dir/packages.json"
+  jq -n '{packages:1}' > "$data_dir/stats.json"
+  jq -n '[{name:"pkg-fail-src", version:"2.0-1", date:"2026-01-01T00:00:00Z"}]' > "$data_dir/updates.json"
   jq -n '{name:"pkg-fail-src", sources:[{name:"stale.tar.gz", url:"https://old.example/stale.tar.gz"}], files:[], build_status:"unknown"}' \
-    > "$data_dir/packageDetails/testdistro/pkg-fail-src.json"
+    > "$data_dir/packageDetails/pkg-fail-src.json"
+  jq -n '{name:"legacy-orphan"}' > "$data_dir/packageDetails/legacy-orphan.json"
 
   jq -n '{name:"pkg-failed-build", version:"3.9-1", files:[{path:"/usr/bin/old", size_bytes:42}],
           package_size_bytes:42, filename:"pkg-failed-build-3.9-1-x86_64.pkg.tar.zst", sha256:"deadbeef",
@@ -166,6 +172,10 @@ test_gen_data_end_to_end() {
     || fail "stale removed-pkg.json in testdistro/ must be pruned"
   [[ -f "$data_dir/packageDetails/deb/storcli.json" && -f "$data_dir/repos/deb.json" ]] \
     || fail "unrelated deb/ shards must NOT be touched by testdistro run"
+  [[ ! -e "$data_dir/packages.json" && ! -e "$data_dir/stats.json" && ! -e "$data_dir/updates.json" ]] \
+    || fail "legacy flat packages.json/stats.json/updates.json must be cleaned up"
+  [[ ! -e "$data_dir/packageDetails/pkg-fail-src.json" && ! -e "$data_dir/packageDetails/legacy-orphan.json" ]] \
+    || fail "legacy flat packageDetails/*.json must be cleaned up after sharded migration"
 
   rm -rf "$tmp"
   echo "PASS: test_gen_data_end_to_end"

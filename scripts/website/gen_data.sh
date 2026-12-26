@@ -265,4 +265,15 @@ while IFS= read -r distro; do
   (( pruned == 0 )) || echo "::notice::pruned $pruned stale packageDetails/$distro file(s)"
 done <<<"$distros"
 
+# Clean up pre-sharding legacy flat metadata files once per-distro shards are written,
+# so WebSite-Kit transitions atomically without manual git edits under src/_data/.
+rm -f \
+  "$website_data_dir/packages.json" \
+  "$website_data_dir/stats.json" \
+  "$website_data_dir/updates.json"
+for legacy_detail in "$details_root"/*.json; do
+  [[ -f "$legacy_detail" ]] || break
+  rm -f "$legacy_detail"
+done
+
 echo "wrote repos/*.json and $entry_count packageDetails/<distro>/*.json shard(s)"
