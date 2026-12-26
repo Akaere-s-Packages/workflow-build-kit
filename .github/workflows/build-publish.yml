@@ -910,8 +910,17 @@ jobs:
           if git diff --cached --quiet; then
             echo "no data changes"
           else
-            git commit -m "chore: sync package data from Registry@${{ github.sha }}"
-            git push
+            git commit -m "chore(archlinux): sync package data from Registry@${{ github.sha }}"
+            pushed=false
+            for _ in 1 2 3; do
+              if git pull --rebase && git push; then
+                pushed=true
+                break
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep 3
+            done
+            [[ "$pushed" == "true" ]] || exit 1
           fi
 
   update-readme:
@@ -935,24 +944,35 @@ jobs:
         with:
           repository: ${{ env.WEBSITE_KIT_REPO }}
           path: website-kit
-      - name: regenerate README package table
+      - name: regenerate README package table and push
         run: |
-          bash build-kit/scripts/registry/update_readme.sh \
-            --registry-root registry \
-            --website-data-dir website-kit/src/_data \
-            --pages-domain "${{ env.PAGES_DOMAIN }}"
-      - name: commit with the default token (does not retrigger this workflow)
-        working-directory: registry
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          if git diff --cached --quiet; then
-            echo "no README changes"
-          else
-            git commit -m "chore: update package table"
-            git push
-          fi
+          git -C registry config user.name "github-actions[bot]"
+          git -C registry config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          default_branch="$(git -C registry symbolic-ref --short HEAD)"
+          wsk_branch="$(git -C website-kit symbolic-ref --short HEAD)"
+          pushed=false
+          for _ in 1 2 3; do
+            git -C registry fetch -q origin "$default_branch"
+            git -C registry reset -q --hard FETCH_HEAD
+            git -C website-kit fetch -q origin "$wsk_branch" && git -C website-kit reset -q --hard FETCH_HEAD || true
+            bash build-kit/scripts/registry/update_readme.sh \
+              --registry-root registry \
+              --website-data-dir website-kit/src/_data \
+              --pages-domain "${{ env.PAGES_DOMAIN }}"
+            git -C registry add README.md
+            if git -C registry diff --cached --quiet; then
+              echo "no README changes"
+              pushed=true
+              break
+            fi
+            git -C registry commit -m "chore: update package table"
+            if git -C registry push origin "HEAD:$default_branch"; then
+              pushed=true
+              break
+            fi
+            sleep 3
+          done
+          [[ "$pushed" == "true" ]] || exit 1
 
   notify-failures:
     needs: publish

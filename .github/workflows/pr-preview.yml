@@ -189,7 +189,7 @@ jobs:
         run: |
           status="failure"
           [[ "${{ steps.build.outcome }}" == "success" ]] && status="success"
-          args=(--name "${{ matrix.name }}" --new-version "${{ steps.meta.outputs.new_version }}"
+          args=(--distro "${{ matrix.distro }}" --name "${{ matrix.name }}" --new-version "${{ steps.meta.outputs.new_version }}"
                 --build-status "$status" --job-url "${{ steps.jobinfo.outputs.url }}"
                 --published-base-url "${{ env.PUBLISHED_BASE_URL }}")
           [[ -n "${{ steps.meta.outputs.old_version }}" ]] && args+=(--old-version "${{ steps.meta.outputs.old_version }}")
