@@ -62,10 +62,14 @@ on:
       WEBSITE_KIT_PUSH_TOKEN:
         required: false
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+# Deliberately no top-level `permissions:` block here: reusable workflows can
+# only maintain or downgrade the calling job's GITHUB_TOKEN permissions, never
+# elevate them, and declaring `write` permissions here would cause GitHub
+# Actions to block read-only `pull_request` callers (such as PRs from external
+# forks via Registry's deb-pr.yml). Instead, `lint`, `matrix`, `build`, and
+# `repo-verify` explicitly downgrade to `contents: read`, while `publish`
+# inherits `contents: write`, `id-token: write`, and `attestations: write` from
+# Registry's deb-repo.yml calling job.
 
 jobs:
   lint:
@@ -311,22 +315,24 @@ jobs:
           for m in "$DEB_ROOT"/dist/manifest/*@*@amd64; do
             pkg=$(basename "$m")
             pkg=${pkg%%@*}
-            load_package "$pkg"
-            docker run --rm \
-              -v "$PWD/build-kit/backends/deb:/kit:ro" \
-              -v "$repo_out:/repo:ro" \
-              -e NAME="$pkg" \
-              -e TEST_CMD="$TEST_CMD" \
-              docker.io/library/debian:stable bash -euxc '
-                export DEBIAN_FRONTEND=noninteractive
-                apt-get update -qq
-                apt-get install -y -qq curl ca-certificates >/dev/null
-                REPO_URL=file:///repo bash /kit/repo.sh
-                apt-cache policy "$NAME" | grep -q "file:/repo/deb"
-                apt-get install -y -qq "$NAME"
-                bash -euxc "$TEST_CMD"
-                apt-get purge -y -qq "$NAME"
-              '
+            (
+              load_package "$pkg"
+              docker run --rm \
+                -v "$PWD/build-kit/backends/deb:/kit:ro" \
+                -v "$repo_out:/repo:ro" \
+                -e NAME="$pkg" \
+                -e TEST_CMD="$TEST_CMD" \
+                docker.io/library/debian:stable bash -euxc '
+                  export DEBIAN_FRONTEND=noninteractive
+                  apt-get update -qq
+                  apt-get install -y -qq curl ca-certificates >/dev/null
+                  REPO_URL=file:///repo bash /kit/repo.sh
+                  apt-cache policy "$NAME" | grep -q "file:/repo/deb"
+                  apt-get install -y -qq "$NAME"
+                  bash -euxc "$TEST_CMD"
+                  apt-get purge -y -qq "$NAME"
+                '
+            )
           done
           shopt -u nullglob
 
