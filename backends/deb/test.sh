@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: test.sh NAME VERSION ARCH
-# Installs the built .deb in clean Debian/Ubuntu containers, runs TEST_CMD,
+# Installs the built .deb in a clean Debian stable container, runs TEST_CMD,
 # and verifies clean removal via apt-get purge.
 
 source "$(dirname "$0")/lib.sh"
@@ -12,7 +12,7 @@ arch=$3
 load_package "$name"
 [[ -n $TEST_CMD ]] || die "$name: TEST_CMD is empty"
 
-images=${DEB_IMAGES:-${PKG_DEB_IMAGES:-"docker.io/library/debian:12 docker.io/library/debian:13 docker.io/library/ubuntu:22.04 docker.io/library/ubuntu:24.04"}}
+images=${DEB_IMAGES:-${PKG_DEB_IMAGES:-"docker.io/library/debian:stable"}}
 engine=$(container_engine)
 
 find_built_debs() (

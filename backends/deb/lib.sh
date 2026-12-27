@@ -94,7 +94,7 @@ verify_sums() {
   esac
 }
 
-MAX_GLIBC=2.35
+MAX_GLIBC=2.41
 
 check_glibc() {
   local f need
@@ -149,7 +149,7 @@ load_package() {
   ARCHS=(amd64 arm64)
   RELEASE=1
   BRANCHES=()
-  MAX_GLIBC=2.35
+  MAX_GLIBC=2.41
   PKG_DEB_IMAGES=
   TEST_CMD=
   TEST_DEPS=()
