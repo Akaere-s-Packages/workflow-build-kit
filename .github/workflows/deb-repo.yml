@@ -88,7 +88,9 @@ jobs:
           recipes=(registry/deb/packages/*/*.sh)
           shopt -u nullglob
           if (( ${#recipes[@]} > 0 )); then
-            shellcheck -x --rcfile build-kit/backends/deb/.shellcheckrc "${recipes[@]}"
+            cp build-kit/backends/deb/.shellcheckrc registry/deb/.shellcheckrc
+            (cd registry/deb && shellcheck -x packages/*/*.sh)
+            rm -f registry/deb/.shellcheckrc
           fi
 
   matrix:
@@ -216,7 +218,7 @@ jobs:
       - name: Install build dependencies and nfpm
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libarchive-tools xz-utils
+          sudo apt-get install -y -qq --no-install-recommends libarchive-tools xz-utils zstd binutils
           case "$(uname -m)" in
             x86_64) nfpm_arch="x86_64" ;;
             aarch64|arm64) nfpm_arch="arm64" ;;
@@ -267,7 +269,7 @@ jobs:
       - name: Assemble signed APT repository & verify client installation
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq apt-utils dpkg-dev gnupg jq xz-utils libarchive-tools
+          sudo apt-get install -y -qq --no-install-recommends apt-utils dpkg-dev gnupg jq xz-utils zstd libarchive-tools
 
           export DEB_ROOT="$PWD/registry/deb"
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
@@ -428,7 +430,7 @@ jobs:
         if: steps.check-secrets.outputs.enabled == 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq apt-utils dpkg-dev gnupg jq xz-utils libarchive-tools
+          sudo apt-get install -y -qq --no-install-recommends apt-utils dpkg-dev gnupg jq xz-utils zstd libarchive-tools
 
       - name: Import GPG signing key
         if: steps.check-secrets.outputs.enabled == 'true'
@@ -441,7 +443,7 @@ jobs:
           if [[ $GPG_PRIVATE_KEY == *"BEGIN PGP PRIVATE KEY BLOCK"* ]]; then
             gpg --batch --import <<< "$GPG_PRIVATE_KEY"
           else
-            base64 -d <<< "$GPG_PRIVATE_KEY" | gpg --batch --import
+            tr -d '[:space:]' <<< "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
           fi
           key_id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
           [[ -n $key_id ]] || { echo "No secret key imported" >&2; exit 1; }
