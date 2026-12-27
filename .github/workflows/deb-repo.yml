@@ -389,7 +389,9 @@ jobs:
         env:
           HAS_GPG: ${{ secrets.GPG_PRIVATE_KEY != '' }}
           HAS_R2: ${{ secrets.R2_BUCKET != '' }}
+          HAS_WEBSITE_TOKEN: ${{ secrets.WEBSITE_KIT_PUSH_TOKEN != '' }}
         run: |
+          echo "has_website_token=$HAS_WEBSITE_TOKEN" >> "$GITHUB_OUTPUT"
           if [[ $HAS_GPG != "true" || $HAS_R2 != "true" ]]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             {
@@ -460,7 +462,7 @@ jobs:
           subject-path: attest-artifacts/*.deb
 
       - name: Sync deb shards to WebSite-Kit
-        if: steps.check-secrets.outputs.enabled == 'true' && secrets.WEBSITE_KIT_PUSH_TOKEN != ''
+        if: steps.check-secrets.outputs.enabled == 'true' && steps.check-secrets.outputs.has_website_token == 'true'
         env:
           WEBSITE_KIT_PUSH_TOKEN: ${{ secrets.WEBSITE_KIT_PUSH_TOKEN }}
         run: |
