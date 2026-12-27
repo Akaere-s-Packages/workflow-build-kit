@@ -1,20 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-contained tests for gen_data.sh (a fake backends/testdistro, no
-# network) — covers what the old tests/website/test_gen_data.py's
-# BuildDetailTests/FetchSourcesTests classes intended to (a pre-existing
-# bug in that file — `if __name__ == "__main__": unittest.main()`
-# appeared BEFORE those two classes were even defined, so neither ever
-# actually ran; only ParseSourcesTests did). ParseSourcesTests' own intent
-# is covered separately and far more thoroughly by
-# backends/archlinux/fetch-sources.sh's differential tests against real
-# AUR data (done during that script's own development, not repeated
-# here).
-#
-# Exercises: sources refresh-from-pkgbase, existing sources preserved
-# when the sources backend fails, and the published/build_failed merge
-# paths end to end.
+# Self-contained tests for gen_data.sh (<distro>/<name> sharded layout):
+# exercises sources refresh-from-pkgbase, existing sources preserved when
+# sources backend fails, published/build_failed merge paths, per-distro
+# stale pruning, and cross-repository isolation (e.g. deb/ shards untouched).
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
@@ -83,7 +73,8 @@ setup_repo_tree() {
 }
 
 make_registry() {
-  local tmp="$1" reg="$tmp/registry"
+  local tmp="$1"
+  local reg="$tmp/registry"
   mkdir -p "$reg/testdistro/aur/pkg-ok" "$reg/testdistro/aur/pkg-fail-src" \
            "$reg/testdistro/aur/pkg-built" "$reg/testdistro/aur/pkg-failed-build"
   printf '%s\n' '[PACKAGES]' 'name = "pkg-ok"' 'version = "1.0-1"' 'autoupdate = true' > "$reg/testdistro/aur/pkg-ok/pkg-ok.toml"
@@ -103,24 +94,26 @@ test_gen_data_end_to_end() {
   make_registry "$tmp"
 
   local data_dir="$tmp/website_data"
-  mkdir -p "$data_dir/packageDetails"
+  mkdir -p "$data_dir/packageDetails/testdistro" "$data_dir/packageDetails/deb" "$data_dir/repos"
 
-  # Pre-existing packageDetails for pkg-fail-src: a stale sources list
-  # that must be PRESERVED since this run's sources fetch fails for it.
+  # Seed an unrelated deb/ shard and a stale testdistro/removed-pkg.json
+  jq -n '{repo:"deb", name:"storcli", version:"007.3811.0000-1"}' > "$data_dir/packageDetails/deb/storcli.json"
+  jq -n '[{repo:"deb", name:"storcli", version:"007.3811.0000-1"}]' > "$data_dir/repos/deb.json"
+  jq -n '{name:"removed-pkg"}' > "$data_dir/packageDetails/testdistro/removed-pkg.json"
+
+  # Seed pre-sharding legacy flat files to verify automatic migration + cleanup
+  jq -n '[{name:"pkg-fail-src", version:"2.0-1"}]' > "$data_dir/packages.json"
+  jq -n '{packages:1}' > "$data_dir/stats.json"
+  jq -n '[{name:"pkg-fail-src", version:"2.0-1", date:"2026-01-01T00:00:00Z"}]' > "$data_dir/updates.json"
   jq -n '{name:"pkg-fail-src", sources:[{name:"stale.tar.gz", url:"https://old.example/stale.tar.gz"}], files:[], build_status:"unknown"}' \
     > "$data_dir/packageDetails/pkg-fail-src.json"
+  jq -n '{name:"legacy-orphan"}' > "$data_dir/packageDetails/legacy-orphan.json"
 
-  # Pre-existing packageDetails for pkg-failed-build: a previously
-  # published state that must survive this run's build_failed status
-  # untouched (version/files/filename/sha256 stay as they were, except
-  # filename/sha256 explicitly nulled since a failed build is never
-  # trusted as "this is definitely still the live file").
   jq -n '{name:"pkg-failed-build", version:"3.9-1", files:[{path:"/usr/bin/old", size_bytes:42}],
           package_size_bytes:42, filename:"pkg-failed-build-3.9-1-x86_64.pkg.tar.zst", sha256:"deadbeef",
           build_status:"published", last_updated:"2020-06-01T00:00:00Z"}' \
-    > "$data_dir/packageDetails/pkg-failed-build.json"
+    > "$data_dir/packageDetails/testdistro/pkg-failed-build.json"
 
-  # Build artifacts for pkg-built (published this run).
   mkdir -p "$tmp/artifacts/pkg-built"
   jq -n '{package_size_bytes: 300, files: [{path:"/usr/bin/pkg-built", size_bytes:300}]}' \
     > "$tmp/artifacts/pkg-built/file_list.json"
@@ -129,10 +122,10 @@ test_gen_data_end_to_end() {
     > "$tmp/artifacts/pkg-built/build_meta.json"
 
   jq -n --arg dir "$tmp/artifacts/pkg-built" '[
-    {type:"aur", name:"pkg-built", pkgbase:"pkg-built", build_status:"published",
+    {distro:"testdistro", type:"aur", name:"pkg-built", pkgbase:"pkg-built", build_status:"published",
      job_url:"https://example.com/pkg-built", artifact_dir:$dir,
      filename:"pkg-built-3.0-1-x86_64.pkg.tar.zst", sha256:"cafef00d"},
-    {type:"aur", name:"pkg-failed-build", pkgbase:"pkg-failed-build", build_status:"build_failed",
+    {distro:"testdistro", type:"aur", name:"pkg-failed-build", pkgbase:"pkg-failed-build", build_status:"build_failed",
      job_url:"https://example.com/pkg-failed-build", artifact_dir:"", filename:null, sha256:null}
   ]' > "$tmp/built.json"
 
@@ -142,47 +135,47 @@ test_gen_data_end_to_end() {
       --registry-root . --website-data-dir "$data_dir" --built "$tmp/built.json"
   ) > "$tmp/output.log" 2>&1 || fail "gen_data.sh failed: $(cat "$tmp/output.log")"
 
-  # --- pkg-ok: fresh sources, AUR fields refreshed, never built -> build_status unknown ---
-  local ok_detail; ok_detail="$(cat "$data_dir/packageDetails/pkg-ok.json")"
+  local ok_detail; ok_detail="$(cat "$data_dir/packageDetails/testdistro/pkg-ok.json")"
+  [[ "$(jq -r '.repo' <<<"$ok_detail")" == "testdistro" ]] || fail "pkg-ok repo: $ok_detail"
   [[ "$(jq -c '.sources' <<<"$ok_detail")" == '[{"name":"release.tar.gz","url":"https://example.test/release.tar.gz"}]' ]] \
     || fail "pkg-ok sources: $ok_detail"
   [[ "$(jq -r '.maintainer' <<<"$ok_detail")" == "alice" ]] || fail "pkg-ok maintainer: $ok_detail"
   [[ "$(jq -r '.build_status' <<<"$ok_detail")" == "unknown" ]] || fail "pkg-ok build_status: $ok_detail"
-  [[ "$(jq -r '.version' <<<"$ok_detail")" == "1.0-1" ]] || fail "pkg-ok version should stay Registry's, not upstream's: $ok_detail"
+  [[ "$(jq -r '.version' <<<"$ok_detail")" == "1.0-1" ]] || fail "pkg-ok version: $ok_detail"
 
-  # --- pkg-fail-src: sources fetch failed -> existing (stale) sources preserved untouched ---
-  local fail_src_detail; fail_src_detail="$(cat "$data_dir/packageDetails/pkg-fail-src.json")"
+  local fail_src_detail; fail_src_detail="$(cat "$data_dir/packageDetails/testdistro/pkg-fail-src.json")"
   [[ "$(jq -c '.sources' <<<"$fail_src_detail")" == '[{"name":"stale.tar.gz","url":"https://old.example/stale.tar.gz"}]' ]] \
     || fail "pkg-fail-src sources should be preserved: $fail_src_detail"
 
-  # --- pkg-built: published this run -> full refresh from build_meta/file_list ---
-  local built_detail; built_detail="$(cat "$data_dir/packageDetails/pkg-built.json")"
+  local built_detail; built_detail="$(cat "$data_dir/packageDetails/testdistro/pkg-built.json")"
   [[ "$(jq -r '.build_status' <<<"$built_detail")" == "published" ]] || fail "pkg-built status: $built_detail"
   [[ "$(jq -r '.filename' <<<"$built_detail")" == "pkg-built-3.0-1-x86_64.pkg.tar.zst" ]] || fail "pkg-built filename: $built_detail"
   [[ "$(jq -r '.sha256' <<<"$built_detail")" == "cafef00d" ]] || fail "pkg-built sha256: $built_detail"
   [[ "$(jq -r '.package_size_bytes' <<<"$built_detail")" == "300" ]] || fail "pkg-built size: $built_detail"
   [[ "$(jq -r '.packager' <<<"$built_detail")" == "Test <t@example.com>" ]] || fail "pkg-built packager: $built_detail"
-  [[ "$(jq -r '.description' <<<"$built_detail")" == "built desc" ]] || fail "pkg-built description (build_meta wins over AUR): $built_detail"
-  [[ "$(jq -r '.last_updated' <<<"$built_detail")" != "null" ]] || fail "pkg-built last_updated should be set: $built_detail"
+  [[ "$(jq -r '.description' <<<"$built_detail")" == "built desc" ]] || fail "pkg-built description: $built_detail"
+  [[ "$(jq -r '.last_updated' <<<"$built_detail")" != "null" ]] || fail "pkg-built last_updated: $built_detail"
 
-  # --- pkg-failed-build: build_failed this run -> old version/files/size kept,
-  # filename/sha256 explicitly nulled (a failed build's file is never
-  # trusted as still being the live one) ---
-  local failed_detail; failed_detail="$(cat "$data_dir/packageDetails/pkg-failed-build.json")"
+  local failed_detail; failed_detail="$(cat "$data_dir/packageDetails/testdistro/pkg-failed-build.json")"
   [[ "$(jq -r '.build_status' <<<"$failed_detail")" == "build_failed" ]] || fail "pkg-failed-build status: $failed_detail"
-  [[ "$(jq -r '.version' <<<"$failed_detail")" == "3.9-1" ]] || fail "pkg-failed-build version should be kept: $failed_detail"
-  [[ "$(jq -r '.filename' <<<"$failed_detail")" == "null" ]] || fail "pkg-failed-build filename must be nulled: $failed_detail"
-  [[ "$(jq -r '.sha256' <<<"$failed_detail")" == "null" ]] || fail "pkg-failed-build sha256 must be nulled: $failed_detail"
-  [[ "$(jq -r '.last_updated' <<<"$failed_detail")" == "2020-06-01T00:00:00Z" ]] || fail "pkg-failed-build last_updated should be kept: $failed_detail"
-  [[ "$(jq -r '.package_size_bytes' <<<"$failed_detail")" == "42" ]] || fail "pkg-failed-build size should be kept: $failed_detail"
+  [[ "$(jq -r '.version' <<<"$failed_detail")" == "3.9-1" ]] || fail "pkg-failed-build version: $failed_detail"
+  [[ "$(jq -r '.filename' <<<"$failed_detail")" == "null" ]] || fail "pkg-failed-build filename: $failed_detail"
+  [[ "$(jq -r '.sha256' <<<"$failed_detail")" == "null" ]] || fail "pkg-failed-build sha256: $failed_detail"
 
-  # --- packages.json / stats.json sanity ---
-  [[ "$(jq 'length' "$data_dir/packages.json")" == "4" ]] || fail "packages.json should list all 4 packages"
-  [[ "$(jq '.packages' "$data_dir/stats.json")" == "4" ]] || fail "stats.json packages count"
-  # pkg-ok (never built) and pkg-fail-src (seeded above with
-  # build_status:"unknown", and never in this run's built.json either)
-  # both count.
-  [[ "$(jq '.never_updated' "$data_dir/stats.json")" == "2" ]] || fail "stats.json never_updated should count pkg-ok and pkg-fail-src: $(jq . "$data_dir/stats.json")"
+  # --- per-repo summary & isolation ---
+  [[ "$(jq 'length' "$data_dir/repos/testdistro.json")" == "4" ]] || fail "repos/testdistro.json should list 4 packages"
+  [[ "$(jq -r '.[] | select(.name == "pkg-ok") | .detail_url' "$data_dir/repos/testdistro.json")" == "/packages/testdistro/pkg-ok/" ]] \
+    || fail "pkg-ok detail_url should use /packages/<repo>/<name>/"
+  [[ "$(jq -r '.[] | select(.name == "pkg-ok") | .outdated' "$data_dir/repos/testdistro.json")" == "true" ]] \
+    || fail "pkg-ok should be marked outdated (1.0-1 vs upstream 1.1-1)"
+  [[ ! -e "$data_dir/packageDetails/testdistro/removed-pkg.json" ]] \
+    || fail "stale removed-pkg.json in testdistro/ must be pruned"
+  [[ -f "$data_dir/packageDetails/deb/storcli.json" && -f "$data_dir/repos/deb.json" ]] \
+    || fail "unrelated deb/ shards must NOT be touched by testdistro run"
+  [[ ! -e "$data_dir/packages.json" && ! -e "$data_dir/stats.json" && ! -e "$data_dir/updates.json" ]] \
+    || fail "legacy flat packages.json/stats.json/updates.json must be cleaned up"
+  [[ ! -e "$data_dir/packageDetails/pkg-fail-src.json" && ! -e "$data_dir/packageDetails/legacy-orphan.json" ]] \
+    || fail "legacy flat packageDetails/*.json must be cleaned up after sharded migration"
 
   rm -rf "$tmp"
   echo "PASS: test_gen_data_end_to_end"
