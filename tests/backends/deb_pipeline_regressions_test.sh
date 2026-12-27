@@ -4,7 +4,7 @@ set -euo pipefail
 # Regression tests for backends/deb/{publish,test,ci-matrix,seed_intra_deps}.sh:
 # 1. publish.sh R2 transient failure & anti-wipe guard (never wipes pool/versions.json on dists sync failure)
 # 2. publish.sh Debian policy version ordering (1.2.0-1 > 1.2.0~rc1-1, 1.2.0+dfsg-1 > 1.2.0-1) & retirement pruning
-# 3. test.sh empty .deps TEST_DEPS under nullglob, 1.0 vs 11.0 disambiguation, and 4-distro default image list
+# 3. test.sh empty .deps TEST_DEPS under nullglob, 1.0 vs 11.0 disambiguation, and Debian stable default image
 # 4. ci-matrix.sh GitHub PR merge commit when main advances past BASE_SHA
 # 5. seed_intra_deps.sh seeding already-published intra-repo dependencies for PR repo-verify
 
@@ -275,7 +275,7 @@ ALLOW_EMPTY_PUBLISH=true DEB_ROOT="$ver_reg/deb" REPO_DEST="$local_repo" "$deb_k
   || fail "retired package .deb must be removed from pool"
 
 # ==============================================================================
-# 3. test.sh empty .deps TEST_DEPS + 1.0 vs 11.0 disambiguation + 4 default images
+# 3. test.sh empty .deps TEST_DEPS + 1.0 vs 11.0 disambiguation + Debian stable default image
 # ==============================================================================
 t_reg="$tmp/t_reg"
 case "$(uname -m)" in
@@ -358,10 +358,10 @@ PATH="$tmp/mockbin:$PATH" CONTAINER_ENGINE="$tmp/mockbin/mock-docker" DEB_ROOT="
 
 [[ -f "$t_reg/deb/dist/.deps/helperdep_1.0-1_${t_arch}.deb" ]] \
   || fail "expected test.sh to build missing TEST_DEPS helperdep into .deps/ (log: $(cat "$tmp/test.out"); files: $(find "$t_reg" -maxdepth 5))"
-[[ "$(wc -l < "$MOCK_DOCKER_LOG" | tr -d '[:space:]')" == "4" ]] \
-  || fail "expected 4 container runs (debian:12, debian:13, ubuntu:22.04, ubuntu:24.04), got: $(cat "$MOCK_DOCKER_LOG")"
-grep -q "docker.io/library/debian:12|/pkg/mainapp_1.0-1_${t_arch}.deb /pkg/.deps/helperdep_1.0-1_${t_arch}.deb" "$MOCK_DOCKER_LOG" \
-  || fail "unexpected PKG args passed to debian:12 container: $(cat "$MOCK_DOCKER_LOG")"
+[[ "$(wc -l < "$MOCK_DOCKER_LOG" | tr -d '[:space:]')" == "1" ]] \
+  || fail "expected 1 container run (debian:stable), got: $(cat "$MOCK_DOCKER_LOG")"
+grep -q "^docker.io/library/debian:stable|/pkg/mainapp_1.0-1_${t_arch}.deb /pkg/.deps/helperdep_1.0-1_${t_arch}.deb$" "$MOCK_DOCKER_LOG" \
+  || fail "unexpected PKG args passed to debian:stable container: $(cat "$MOCK_DOCKER_LOG")"
 
 # ==============================================================================
 # 4. ci-matrix.sh GitHub PR merge commit when main advances past BASE_SHA

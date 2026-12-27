@@ -231,7 +231,7 @@ jobs:
       - name: Build .deb package
         run: DEB_ROOT="$PWD/registry/deb" bash build-kit/backends/deb/build.sh "$PACKAGE" "$VERSION" "$ARCH"
 
-      - name: Test .deb package in Debian & Ubuntu containers
+      - name: Test .deb package in Debian stable container
         run: DEB_ROOT="$PWD/registry/deb" bash build-kit/backends/deb/test.sh "$PACKAGE" "$VERSION" "$ARCH"
 
       - uses: actions/upload-artifact@v7
@@ -317,7 +317,7 @@ jobs:
               -v "$repo_out:/repo:ro" \
               -e NAME="$pkg" \
               -e TEST_CMD="$TEST_CMD" \
-              docker.io/library/debian:13 bash -euxc '
+              docker.io/library/debian:stable bash -euxc '
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update -qq
                 apt-get install -y -qq curl ca-certificates >/dev/null
