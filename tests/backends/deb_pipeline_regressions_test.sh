@@ -404,6 +404,15 @@ cm_pkgs="$(sed -n 's/^matrix=//p' <<< "$cm_out" | jq -r '[.[].package] | unique 
 [[ "$cm_pkgs" == "pkg-pr" ]] \
   || fail "expected ci-matrix.sh to select only pkg-pr on stale BASE_SHA merge ref, got: $cm_pkgs"
 
+# Changing .github/workflows/deb-pr.yml in a PR must select all=true
+mkdir -p "$cm_reg/.github/workflows"
+echo "name: deb-pr" > "$cm_reg/.github/workflows/deb-pr.yml"
+git -C "$cm_reg" add .github/workflows/deb-pr.yml
+git -C "$cm_reg" commit -q -m "touch deb-pr.yml"
+cm_wf_out="$(DEB_ROOT="$cm_reg/deb" "$deb_kit/ci-matrix.sh" "$main_sha")"
+grep -q '^all=true$' <<< "$cm_wf_out" \
+  || fail "expected ci-matrix.sh to set all=true when .github/workflows/deb-pr.yml changes, got: $cm_wf_out"
+
 # ==============================================================================
 # 5. seed_intra_deps.sh for PR modifying B which depends on already-published A
 # ==============================================================================
