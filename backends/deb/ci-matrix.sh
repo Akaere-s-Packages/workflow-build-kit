@@ -19,7 +19,7 @@ if [[ -n $base && $base != "0000000000000000000000000000000000000000" ]]; then
 fi
 
 if [[ -n ${diff_range:-} ]] &&
-  changed=$(git -C "$REPO_ROOT" diff --name-only "$diff_range" -- deb/ .github/workflows/deb-repo.yml 2>/dev/null); then
+  changed=$(git -C "$REPO_ROOT" diff --name-only "$diff_range" -- deb/ .github/workflows/deb-repo.yml .github/workflows/deb-pr.yml 2>/dev/null); then
   all=false
   repo=false
   while read -r f; do
